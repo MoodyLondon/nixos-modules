@@ -1,6 +1,6 @@
 # nixos-modules
 
-Reusable NixOS modules. This flake has **no `nixpkgs` input**; consumers use their own `pkgs`. Agent notes for the next session are in [`HANDOFF.md`](./HANDOFF.md).
+Reusable NixOS modules. This flake has **no `nixpkgs` input**; consumers use their own `pkgs`.
 
 There is no catch-all default module. Import only the modules you need.
 
@@ -35,3 +35,30 @@ NixOS wraps the package (`aic8800d80-unstable`, zstd). The module allows unfree 
   imports = [ nixos-modules.nixosModules.aic8800d80 ];
 }
 ```
+
+## `macbookpro14-2`
+
+Hardware support for the MacBook Pro 13" 2017 Touch Bar (A1706, MacBookPro14,2). `nixosModules.macbookpro14-2` imports all of the parts below; each part is also exported on its own.
+
+| Module | What it does |
+| --- | --- |
+| `macbookpro14-2-wifi` | BCM43602 on `brcmfmac`: blacklists the competing drivers, installs the board NVRAM file, pins NetworkManager to the permanent MAC |
+| `macbookpro14-2-touchbar` | Out-of-tree `apple-ib-drv` modules for the T1 iBridge chip, plus `tb-fnmode-toggle` |
+| `macbookpro14-2-keyboard` | `hid_apple fnmode=2` and keyboard-backlight permissions for the `video` group |
+| `macbookpro14-2-bluetooth` | Enables Bluetooth (in-kernel driver) |
+| `macbookpro14-2-audio` | `sof-firmware` |
+| `macbookpro14-2-efi` | `boot.loader.efi.canTouchEfiVariables = false`, required for Apple firmware |
+
+The trackpad needs no module: the in-kernel driver handles it.
+
+The NVRAM file here carries no MAC address, because this repo is public. Set the machine's own from the host:
+
+```nix
+{ nixos-modules, ... }:
+{
+  imports = [ nixos-modules.nixosModules.macbookpro14-2 ];
+  hardware.macbookpro14-2.wifi.macAddress = "00:11:22:33:44:55";
+}
+```
+
+The NVRAM file sets `ccode=GB`. The Touch Bar driver is last built against kernel 6.18.

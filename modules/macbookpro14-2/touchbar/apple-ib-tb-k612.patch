@@ -1,0 +1,317 @@
+--- a/apple-ib-tb.c	2026-03-10 21:44:38.115616030 +0000
++++ b/apple-ib-tb.c	2026-03-13 21:11:40.892635393 +0000
+@@ -47,7 +47,6 @@
+ #define HID_USAGE_MODE		(HID_UP_CUSTOM | 0x0004)
+ #define HID_USAGE_APPLE_APP	(HID_UP_APPLE  | 0x0001)
+ #define HID_USAGE_DISP		(HID_UP_APPLE  | 0x0021)
+-#define HID_USAGE_DISP_AUX1	(HID_UP_APPLE  | 0x0020)
+ 
+ #define APPLETB_MAX_TB_KEYS	13	/* ESC, F1-F12 */
+ 
+@@ -144,10 +143,11 @@
+ 
+ 	struct hid_field	*mode_field;
+ 	struct hid_field	*disp_field;
+-	struct hid_field	*disp_field_aux1;
+ 	struct appletb_iface_info {
+ 		struct hid_device	*hdev;
+ 		struct usb_interface	*usb_iface;
++		unsigned int		report_id;
++		unsigned int		report_type;
+ 		bool			suspended;
+ 	}			mode_iface, disp_iface;
+ 
+@@ -158,6 +158,7 @@
+ 	bool			last_tb_keys_pressed[APPLETB_MAX_TB_KEYS];
+ 	bool			last_tb_keys_translated[APPLETB_MAX_TB_KEYS];
+ 	bool			last_fn_pressed;
++	bool			last_meta_pressed;
+ 
+ 	ktime_t			last_event_time;
+ 
+@@ -202,7 +203,7 @@
+ static struct appletb_device *appletb_dev;
+ 
+ static int appletb_send_usb_ctrl(struct appletb_iface_info *iface_info,
+-				 __u8 requesttype, struct hid_report *report,
++				 __u8 requesttype,
+ 				 void *data, __u16 size)
+ {
+ 	struct usb_device *dev = interface_to_usbdev(iface_info->usb_iface);
+@@ -213,7 +214,8 @@
+ 	do {
+ 		rc = usb_control_msg(dev, usb_sndctrlpipe(dev, 0),
+ 				     HID_REQ_SET_REPORT, requesttype,
+-				     (report->type + 1) << 8 | report->id,
++				     (iface_info->report_type + 1) << 8 |
++					iface_info->report_id,
+ 				     ifnum, data, size, 2000);
+ 		if (rc != -EPIPE)
+ 			break;
+@@ -224,17 +226,16 @@
+ 	return (rc > 0) ? 0 : rc;
+ }
+ 
+-static bool appletb_disable_autopm(struct hid_device *hdev)
++static bool appletb_disable_autopm(struct appletb_iface_info *iface_info)
+ {
+ 	int rc;
+ 
+-	rc = hid_hw_power(hdev, PM_HINT_FULLON);
++	rc = usb_autopm_get_interface(iface_info->usb_iface);
+ 
+ 	if (rc == 0)
+ 		return true;
+ 
+-	hid_err(hdev,
+-		"Failed to disable auto-pm on touch bar device (%d)\n", rc);
++	pr_err("tb: Failed to disable auto-pm on touch bar device (%d)\n", rc);
+ 	return false;
+ }
+ 
+@@ -248,18 +249,21 @@
+ static int appletb_set_tb_mode(struct appletb_device *tb_dev,
+ 			       unsigned char mode)
+ {
+-	struct hid_report *report;
+ 	void *buf;
+ 	bool autopm_off = false;
+ 	int rc;
+ 
++	pr_info("tb: set_mode: mode=%u\n", mode);
++
+ 	if (!tb_dev->mode_iface.hdev)
+ 		return -ENOTCONN;
+ 
+-	report = tb_dev->mode_field->report;
+-
+ 	if (tb_dev->is_t2) {
+-		char data[] = { use_correct_report ? report->id : 0, mode };
++		unsigned char data[] = {
++			use_correct_report ?
++				tb_dev->mode_iface.report_id : 0,
++			mode
++		};
+ 		buf = kmemdup(data, sizeof(data), GFP_KERNEL);
+ 	} else {
+ 		buf = kmemdup(&mode, 1, GFP_KERNEL);
+@@ -267,52 +271,26 @@
+ 	if (!buf)
+ 		return -ENOMEM;
+ 
+-	autopm_off = appletb_disable_autopm(tb_dev->mode_iface.hdev);
++	autopm_off = appletb_disable_autopm(&tb_dev->mode_iface);
+ 
+ 	if (tb_dev->is_t2)
+ 		rc = appletb_send_usb_ctrl(&tb_dev->mode_iface,
+ 					   USB_DIR_OUT | USB_TYPE_CLASS |
+ 					   USB_RECIP_INTERFACE,
+-					   report, buf, 2);
++					   buf, 2);
+ 	else
+ 		rc = appletb_send_usb_ctrl(&tb_dev->mode_iface,
+ 					   USB_DIR_OUT | USB_TYPE_VENDOR |
+ 					   USB_RECIP_DEVICE,
+-					   report, buf, 1);
++					   buf, 1);
+ 	if (rc < 0)
+ 		dev_err(tb_dev->log_dev,
+ 			"Failed to set touch bar mode to %u (%d)\n", mode, rc);
+ 
+-	if (autopm_off)
+-		hid_hw_power(tb_dev->mode_iface.hdev, PM_HINT_NORMAL);
+-
+-	kfree(buf);
++	pr_info("tb: set_mode: rc=%d\n", rc);
+ 
+-	return rc;
+-}
+-
+-/*
+- * We don't use hid_hw_request() because that doesn't allow us to get the
+- * returned status from the usb-control request; we also don't use
+- * hid_hw_raw_request() because would mean duplicating the retry-on-EPIPE
+- * in our appletb_send_usb_ctrl().
+- */
+-static int appletb_send_hid_report(struct appletb_iface_info *iface_info,
+-				   struct hid_report *report)
+-{
+-	unsigned char *buf;
+-	int rc;
+-
+-	buf = hid_alloc_report_buf(report, GFP_KERNEL);
+-	if (!buf)
+-		return -ENOMEM;
+-
+-	hid_output_report(report, buf);
+-
+-	rc = appletb_send_usb_ctrl(iface_info,
+-				   USB_DIR_OUT | USB_TYPE_CLASS |
+-							USB_RECIP_INTERFACE,
+-				   report, buf, hid_report_len(report));
++	if (autopm_off)
++		usb_autopm_put_interface(tb_dev->mode_iface.usb_iface);
+ 
+ 	kfree(buf);
+ 
+@@ -322,44 +300,42 @@
+ static int appletb_set_tb_disp(struct appletb_device *tb_dev,
+ 			       unsigned char disp)
+ {
+-	struct hid_report *report;
++	unsigned char *report;
+ 	int rc;
+ 
+ 	if (!tb_dev->disp_iface.hdev)
+ 		return -ENOTCONN;
+ 
+-	report = tb_dev->disp_field->report;
+-
+-	rc = hid_set_field(tb_dev->disp_field_aux1, 0, 1);
+-	if (rc) {
+-		dev_err(tb_dev->log_dev,
+-			"Failed to set display report field (%d)\n", rc);
+-		return rc;
+-	}
+-
+-	rc = hid_set_field(tb_dev->disp_field, 0, disp);
+-	if (rc) {
+-		dev_err(tb_dev->log_dev,
+-			"Failed to set display report field (%d)\n", rc);
+-		return rc;
+-	}
+-
+ 	/*
+ 	 * Keep the USB interface powered on while the touch bar display is on
+ 	 * for better responsiveness.
+ 	 */
+ 	if (disp != APPLETB_CMD_DISP_OFF && !tb_dev->tb_autopm_off)
+ 		tb_dev->tb_autopm_off =
+-			appletb_disable_autopm(report->device);
++			appletb_disable_autopm(&tb_dev->disp_iface);
++
++	/* Hardcoded 11-byte display report (from cachyos fork) */
++	report = kmemdup((unsigned char[]){ 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
++			 11, GFP_KERNEL);
++	if (!report)
++		return -ENOMEM;
+ 
+-	rc = appletb_send_hid_report(&tb_dev->disp_iface, report);
++	report[0] = tb_dev->disp_iface.report_id;
++	report[2] = disp;
++
++	rc = appletb_send_usb_ctrl(&tb_dev->disp_iface,
++				   USB_DIR_OUT | USB_TYPE_CLASS |
++				   USB_RECIP_INTERFACE,
++				   report, 11);
+ 	if (rc < 0)
+ 		dev_err(tb_dev->log_dev,
+ 			"Failed to set touch bar display to %u (%d)\n", disp,
+ 			rc);
+ 
++	kfree(report);
++
+ 	if (disp == APPLETB_CMD_DISP_OFF && tb_dev->tb_autopm_off) {
+-		hid_hw_power(tb_dev->disp_iface.hdev, PM_HINT_NORMAL);
++		usb_autopm_put_interface(tb_dev->disp_iface.usb_iface);
+ 		tb_dev->tb_autopm_off = false;
+ 	}
+ 
+@@ -399,6 +375,9 @@
+ 
+ 	spin_unlock_irqrestore(&tb_dev->tb_lock, flags);
+ 
++	pr_info("tb: worker: pending_mode=%u pending_disp=%u\n",
++		pending_mode, pending_disp);
++
+ 	if (pending_mode != APPLETB_CMD_MODE_NONE)
+ 		rc1 = appletb_set_tb_mode(tb_dev, pending_mode);
+ 	if (pending_mode != APPLETB_CMD_MODE_NONE &&
+@@ -408,7 +387,7 @@
+ 		rc2 = appletb_set_tb_disp(tb_dev, pending_disp);
+ 
+ 	if (restore_autopm && tb_dev->tb_autopm_off)
+-		appletb_disable_autopm(tb_dev->disp_field->report->device);
++		appletb_disable_autopm(&tb_dev->disp_iface);
+ 
+ 	spin_lock_irqsave(&tb_dev->tb_lock, flags);
+ 
+@@ -853,6 +832,22 @@
+ 	if (type == EV_KEY && code == KEY_FN && value != 2)
+ 		tb_dev->last_fn_pressed = value;
+ 
++	if (type == EV_KEY && code == KEY_LEFTMETA && value != 2)
++		tb_dev->last_meta_pressed = value;
++
++	/* Fn+Cmd toggle: KEY_FN arrives after modifiers in the same frame */
++	if (type == EV_KEY && code == KEY_FN && value == 1 &&
++	    tb_dev->last_meta_pressed) {
++		tb_dev->fn_mode = (tb_dev->fn_mode == APPLETB_FN_MODE_NORM) ?
++				   APPLETB_FN_MODE_SPCL : APPLETB_FN_MODE_NORM;
++		pr_info("tb: fn+cmd toggle: fn_mode=%d\n", tb_dev->fn_mode);
++	}
++
++	if (type == EV_KEY)
++		pr_info("tb: inp_key: code=%u value=%d fn=%d meta=%d\n",
++			code, value, tb_dev->last_fn_pressed,
++			tb_dev->last_meta_pressed);
++
+ 	tb_dev->last_event_time = ktime_get();
+ 
+ 	appletb_update_touchbar_no_lock(tb_dev, false);
+@@ -912,8 +907,9 @@
+ 	if (rc)
+ 		goto err_unregister_handle;
+ 
+-	dev_dbg(tb_dev->log_dev, "Connected to %s input device\n",
+-		handle == &tb_dev->kbd_handle ? "keyboard" : "touchpad");
++	pr_info("tb: inp_connect: connected to %s input device (%s)\n",
++		handle == &tb_dev->kbd_handle ? "keyboard" : "touchpad",
++		dev_name(&dev->dev));
+ 
+ 	return 0;
+ 
+@@ -1000,19 +996,6 @@
+ 
+ 		iface_info = &tb_dev->disp_iface;
+ 		tb_dev->disp_field = field;
+-		tb_dev->disp_field_aux1 =
+-			appleib_find_hid_field(hdev, HID_USAGE_APPLE_APP,
+-					       HID_USAGE_DISP_AUX1);
+-
+-		if (!tb_dev->disp_field_aux1 ||
+-		    tb_dev->disp_field_aux1->report !=
+-						tb_dev->disp_field->report) {
+-			dev_err(tb_dev->log_dev,
+-				"Unexpected report structure for report %u in device %s\n",
+-				tb_dev->disp_field->report->id,
+-				dev_name(&hdev->dev));
+-			return -ENODEV;
+-		}
+ 	}
+ 
+ 	usb_iface = appletb_get_usb_iface(hdev);
+@@ -1025,8 +1008,14 @@
+ 
+ 	iface_info->hdev = hdev;
+ 	iface_info->usb_iface = usb_get_intf(usb_iface);
++	iface_info->report_id = field->report->id;
++	iface_info->report_type = field->report->type;
+ 	iface_info->suspended = false;
+ 
++	pr_info("tb: probe: captured report_id=%u report_type=%u for %s\n",
++		iface_info->report_id, iface_info->report_type,
++		(iface_info == &tb_dev->mode_iface) ? "mode" : "disp");
++
+ 	return 1;
+ }
+ 
+@@ -1259,7 +1248,7 @@
+ 		appletb_set_tb_disp(tb_dev, APPLETB_CMD_DISP_ON);
+ 
+ 		if (tb_dev->tb_autopm_off)
+-			hid_hw_power(tb_dev->disp_iface.hdev, PM_HINT_NORMAL);
++			usb_autopm_put_interface(tb_dev->disp_iface.usb_iface);
+ 
+ 		dev_info(tb_dev->log_dev, "Touchbar deactivated\n");
+ 	}
