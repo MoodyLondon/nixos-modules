@@ -28,8 +28,22 @@ in
   # filp_open() rather than the kernel's request_firmware() API, so it can't
   # see through NixOS's zstd-compressed /run/current-system/firmware. Point it
   # straight at this package's own uncompressed copy instead.
+  #
+  # ps_on=0 disables 802.11 power save, which this chipset needs in order to
+  # hold a link: with power save on it stalls and intermittently drops.
+  # networking.networkmanager.wifi.powersave cannot do this. The driver
+  # registers cfg80211 .set_power_mgmt, so NetworkManager and the kernel both
+  # believe power save is settable at runtime, but the body of
+  # rwnx_cfg80211_set_power_mgmt (rwnx_main.c) is entirely behind `#if 0` and
+  # returns 0 without sending the firmware anything. The module parameter is
+  # the only control that works, it defaults to enabled
+  # (COMMON_PARAM(ps_on, true, true) in rwnx_mod_params.c), and it is
+  # registered S_IRUGO so it cannot be changed after the module loads. It also
+  # drives WIPHY_FLAG_PS_ON_BY_DEFAULT, so leaving it on means every interface
+  # the adapter creates comes up with dynamic power save enabled.
   boot.extraModprobeConfig = ''
     options aic_load_fw aic_fw_path=${aic8800d80}/lib/firmware/aic8800D80
+    options aic8800_fdrv ps_on=0
   '';
 
   # This adapter cold-boots into "Aic MSC" mass-storage mode (a69c:5724) and
